@@ -1,0 +1,38 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function myHousehold() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.householdId;
+    }
+    function pointsTo(householdId) {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        myHousehold() == householdId;
+    }
+    // A member removed from the household loses access to it
+    function notRemoved(householdId) {
+      return !exists(/databases/$(database)/documents/households/$(householdId)) ||
+        !(request.auth.uid in get(/databases/$(database)/documents/households/$(householdId)).data.get('removedIds', []));
+    }
+
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+
+    match /households/{householdId} {
+      // Reading is still allowed so a removed member's app can see it was removed and move on
+      allow read: if pointsTo(householdId);
+      allow write: if pointsTo(householdId) && notRemoved(householdId);
+
+      match /{subcollection}/{docId} {
+        allow read, write: if pointsTo(householdId) && notRemoved(householdId);
+      }
+    }
+
+    match /invites/{email} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null;
+    }
+  }
+}

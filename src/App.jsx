@@ -150,7 +150,8 @@ const HE = {
   // Nav / general
   "Today":"היום","Calendar":"לוח שנה","Tasks":"משימות","Areas":"אזורים","DONE":"בוצע",
   "Happy Home":"בית שמח","Happy Home 🏡":"בית שמח 🏡","Chore Tracker ✨":"מעקב מטלות ✨","Loading…":"טוען…",
-  "Save":"שמור","1 member":"חבר/ה אחד/ת","{n} members":"{n} חברים","Taking longer than usual…":"זה לוקח יותר זמן מהרגיל…","Something went wrong":"משהו השתבש",
+  "Save":"שמור","Remove":"הסרה",
+  "Remove {name} from the household? They will no longer see your tasks.":"להסיר את {name} ממשק הבית? הוא/היא לא יראו יותר את המשימות שלכם.","1 member":"חבר/ה אחד/ת","{n} members":"{n} חברים","Taking longer than usual…":"זה לוקח יותר זמן מהרגיל…","Something went wrong":"משהו השתבש",
   "Check your internet connection and try again.":"בדקו את החיבור לאינטרנט ונסו שוב.","Try again":"לנסות שוב",
   "Sign out and sign in again":"להתנתק ולהתחבר מחדש","✏️ Edit":"✏️ עריכה","(you)":"(את/ה)",
   // Auth
@@ -360,6 +361,11 @@ export default function Root() {
 
       if (snap.exists()) {
         const existing = { id: firebaseUser.uid, ...snap.data() };
+        if (await wasRemovedFrom(existing)) {
+          existing.householdId = uid();
+          await updateDoc(userRef, { householdId: existing.householdId });
+          await createHousehold(existing);
+        }
         setUser(existing);
         if (pendingJoin && pendingJoin !== existing.householdId) setJoinOffer(pendingJoin);
         else localStorage.removeItem("hc:join");
@@ -446,6 +452,18 @@ export default function Root() {
   if (!user) return <AuthScreen/>;
   if (joinOffer) return <JoinPrompt busy={joinBusy} error={joinError} onAccept={acceptJoin} onDecline={declineJoin}/>;
   return <App user={user} fbUser={fbUser} onLogout={logout}/>;
+}
+
+// True when the user's household no longer lists them (another member removed them).
+async function wasRemovedFrom(u) {
+  try {
+    const hs = await getDoc(doc(db, "households", u.householdId));
+    if (!hs.exists()) return false;
+    const d = hs.data();
+    return (d.removedIds||[]).includes(u.id) && !(d.members||[]).some(m=>m.id===u.id);
+  } catch {
+    return false;
+  }
 }
 
 // Adds the user to a household's members list. Requires the user doc to already point at it.
@@ -783,7 +801,12 @@ function App({ user, onLogout }) {
   useEffect(() => {
     if (!hid) return;
     const hhRef = doc(db, "households", hid);
-    const u1 = onSnapshot(hhRef, snap => { if(snap.exists()) setHousehold(snap.data()); });
+    const u1 = onSnapshot(hhRef, snap => {
+      if (!snap.exists()) return;
+      const d = snap.data();
+      if ((d.removedIds||[]).includes(user.id) && !(d.members||[]).some(m=>m.id===user.id)) { window.location.reload(); return; }
+      setHousehold(d);
+    });
     const u2 = onSnapshot(collection(db, "households", hid, "areas"),  snap => setAreas(snap.docs.map(d=>({id:d.id,...d.data()}))));
     const u3 = onSnapshot(collection(db, "households", hid, "tasks"),  snap => setTasks(snap.docs.map(d=>({id:d.id,...d.data()}))));
     const u4 = onSnapshot(doc(db, "households", hid, "done", "state"), snap => { if(snap.exists()) setDone(snap.data()); });
@@ -834,6 +857,22 @@ function App({ user, onLogout }) {
       householdId: hid, invitedBy: user.name, invitedAt: serverTimestamp()
     });
     return null;
+  };
+  const removeMember = async (member) => {
+    const ok = window.confirm(trf("Remove {name} from the household? They will no longer see your tasks.", {name: member.name}));
+    if (!ok) return;
+    const hs = await getDoc(doc(db, "households", hid));
+    const d = hs.data() || {};
+    await updateDoc(doc(db, "households", hid), {
+      members: (d.members||[]).filter(m=>m.id!==member.id),
+      removedIds: arrayUnion(member.id),
+    });
+    // Unassign them from tasks
+    for (const t of tasks) {
+      if ((t.assignedTo||[]).includes(member.id)) {
+        await updateDoc(doc(db, "households", hid, "tasks", t.id), { assignedTo: t.assignedTo.filter(x=>x!==member.id) });
+      }
+    }
   };
   const renameHousehold = async (name) => {
     await updateDoc(doc(db, "households", hid), { name });
@@ -1186,7 +1225,7 @@ function App({ user, onLogout }) {
       {areaModal!==null&&<AreaModal area={areaModal.id?areaModal:null} onSave={saveArea} onClose={()=>setAreaModal(null)}/>}
       {taskModal!==null&&<TaskModal task={taskModal.id?taskModal:null} areas={areas} members={household?.members||[]} onSave={saveTask} onClose={()=>setTaskModal(null)}/>}
       {showAccount&&(
-        <AccountSheet user={user} household={household} onInvite={sendInvite}
+        <AccountSheet user={user} household={household} onInvite={sendInvite} onRemoveMember={removeMember}
           onRename={renameHousehold} onLogout={onLogout} onClose={()=>setShowAccount(false)}
           themeKey={themeKey} onThemeChange={changeTheme} T={T}
           lang={lang} onLangChange={changeLang}/>
@@ -1312,7 +1351,7 @@ function CalendarView({ tasks, done, areas, members, calView, setCalView, calDat
 }
 
 // ── Account Sheet ──────────────────────────────────────────────────────────────
-function AccountSheet({ user, household, onInvite, onRename, onLogout, onClose, themeKey, onThemeChange, T=THEMES.fun, lang, onLangChange }) {
+function AccountSheet({ user, household, onInvite, onRemoveMember, onRename, onLogout, onClose, themeKey, onThemeChange, T=THEMES.fun, lang, onLangChange }) {
   const [inviteEmail,setInviteEmail]=useState("");
   const [inviteMsg,  setInviteMsg]  =useState("");
   const [inviteOk,   setInviteOk]   =useState(false);
@@ -1380,6 +1419,10 @@ function AccountSheet({ user, household, onInvite, onRename, onLogout, onClose, 
               <div style={{fontSize:11,color:"#bbb"}}>{m.email}</div>
             </div>
             <Pill bg={m.role==="owner"?"#fff0ba":"#f5f5f5"}>{m.role==="owner"?tr("👑 Owner"):tr("👤 Member")}</Pill>
+            {m.id!==user.id&&(
+              <button className="bn" onClick={()=>onRemoveMember(m)} title={tr("Remove")}
+                style={{background:"#fff0f3",border:"none",borderRadius:10,padding:"6px 9px",cursor:"pointer",fontSize:15,flexShrink:0}}>🗑️</button>
+            )}
           </div>
         ))}
       </div>
